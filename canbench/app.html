@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101e30">
+<title>CANbench · CANnectivity performance lab</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23132337'/%3E%3Cpath d='M3 19H9V9H16V23H23V13H29' stroke='%235ee6c3' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+<style>/*CSS*/</style></head>
+<body>
+<header>
+ <div class="wrap bar">
+  <div class="brand"><svg width="35" height="34" viewBox="0 0 36 34" aria-hidden="true"><path d="M1 19H8V7H16V26H24V13H34" fill="none" stroke="#60eac4" stroke-width="3.3" stroke-linejoin="round"/><circle cx="33" cy="13" r="2.6" fill="#60eac4"/></svg><span>CAN<span style="font-weight:450">bench</span></span></div>
+  <nav aria-label="Sections"><button data-page="overview" aria-current="page"><i data-i="dashboard"></i>Overview</button><button data-page="log"><i data-i="list"></i>Trial log</button><button data-page="method"><i data-i="book"></i>Method</button></nav>
+  <div class="tools"><button id="import"><i data-i="upload"></i>Import</button><input type="file" id="input" hidden accept=".json,application/json">
+   <div class="relative"><button id="export" aria-expanded="false"><i data-i="download"></i>Export<i data-i="down"></i></button>
+    <div id="menu" class="popover" hidden>
+      <button data-save="print"><i data-i="print"></i>Print / Save PDF</button>
+      <button data-save="json"><i data-i="file"></i>Session JSON</button>
+      <button data-save="summary"><i data-i="grid"></i>Trial summary CSV</button>
+      <button data-save="frames"><i data-i="list"></i>Raw frames CSV</button>
+    </div>
+   </div>
+  </div>
+ </div>
+</header>
+<main class="wrap">
+ <div class="hero">
+  <div><div class="kicker">CANnectivity <span>/</span> performance lab</div>
+   <h1 id="title">Release comparison</h1>
+  </div>
+  <div id="buttons" class="actions">
+   <div class="chooser"><i data-i="flask"></i><select id="scenario" aria-label="Next software test scenario" title="Next software test scenario"><option value="delay">Inject FD delay</option><option value="loss">Drop 5% of FD frames</option><option value="clean">Matched profiles</option></select><i data-i="down"></i></div>
+   <button class="primary" id="run"><i data-i="play"></i>Run software test</button>
+  </div>
+ </div>
+ <div id="statusline"><span id="source"></span><span id="explain"></span><button class="textbutton" id="restore"><i data-i="list"></i>Recordings</button></div>
+ <section id="overview">
+  <div class="headstrip">
+   <div id="modes" class="seg" aria-label="Bus mode"><button data-mode="Classic">Classic CAN</button><button data-mode="FD" aria-pressed="true">CAN FD</button></div>
+   <div id="modeInfo"></div>
+   <div class="legend"><span><b class="key a">A</b><span id="legendA"></span></span><span><b class="key b">B</b><span id="legendB"></span></span></div>
+  </div>
+  <div id="cards"></div>
+  <div class="plotrow">
+   <section class="panel plot">
+    <div class="plothead"><div><h2 id="plotTitle">Latency trace</h2><p id="plotSub"></p></div>
+    <div class="seg tiny" id="charts"><button data-chart="latency" aria-pressed="true">Latency</button><button data-chart="delivery">Delivery</button></div></div>
+    <div class="graph" id="graph" tabindex="0" role="img" aria-label="Comparison trace. Arrow keys inspect data points."></div>
+    <div id="tooltip" hidden></div>
+   </section>
+   <section class="panel checks">
+    <div class="inline"><h2>Release checks</h2><button class="adjust" id="limits"><i data-i="tune"></i>Limits</button></div>
+    <div id="checkTable"></div><div id="finding" aria-live="polite"></div>
+   </section>
+  </div>
+  <div class="panel tablebox"><div class="inline"><h2>Trial comparison</h2><button class="textbutton" id="openLog">View all trials</button></div><div class="scroll" id="trials"></div></div>
+ </section>
+ <section id="log" hidden>
+   <div class="panel tablebox"><div class="inline logtitle"><h2>All 12 trials</h2><button class="adjust" data-save="summary"><i data-i="download"></i>Summary CSV</button></div><div class="scroll" id="allTrials"></div></div>
+   <div class="panel tablebox"><div class="inline logtitle"><h2>Frame records</h2><div class="chooser"><select id="rowPicker" aria-label="Trial to inspect"></select><i data-i="down"></i></div></div><div class="scroll records" id="records"></div></div>
+ </section>
+ <section id="method" hidden>
+  <div class="panel prose">
+   <h2>What this session measured</h2><div id="metadata"></div>
+   <p id="provenance"></p>
+   <h2>The test sequence</h2>
+   <p>Every comparison contains two profiles, two payload sizes and three trials per combination. Each trial schedules 100 numbered messages at 10 ms intervals. The 8-byte payload represents Classic CAN. The 64-byte payload represents CAN FD. One comparison covers 1,200 messages.</p>
+   <p>In the browser, a local MessageChannel transfers a byte buffer to a software responder. The responder requests a 1 ms timer, then returns the buffer. The browser checks its sequence and payload and measures elapsed time with a monotonic clock. This includes scheduling and processing time. Keep the tab in the foreground.</p>
+   <p>Choose <strong>Inject FD delay</strong> to add a requested 3–5 ms to one in five B messages in CAN FD. Choose <strong>Drop 5% of FD frames</strong> to withhold five of every 100 FD replies in B. <strong>Matched profiles</strong> treats both profiles identically. Host timing can still vary. These controls apply to new software runs only.</p>
+   <h2>Reading the results</h2>
+   <p><strong>Latency</strong> runs from application send to receipt. Each mode and profile pools the delivered frames from three trials. The median and p95 use nearest rank. The latency plot shows the p95 of each consecutive ten-frame group. A group of ten has its maximum as p95. The dashed reference line is the pooled p95 limit. Individual peaks do not decide the check.</p>
+   <p><strong>Delivery</strong> includes messages matched by the end of the one-second trial plus a 100 ms grace period. <strong>Throughput</strong> counts messages received inside the first second, averaged over three trials. It measures delivery at a fixed offered rate, not maximum bus capacity.</p>
+   <p id="ruleText"></p>
+   <h2>Use your own bench data</h2>
+   <p>The GitHub comparison report contains both measurement sets. Use the Method tab to check their source. The companion Python runner supports two preconfigured SocketCAN channels on a dedicated, isolated Linux lab bench. Capture six trials with each installed firmware build, combine them, then import the resulting <code>session.json</code>. Build labels are operator-supplied. The browser never connects to a CAN device.</p>
+   <p>No measurements are uploaded. Export your data before leaving the page. JSON restores the complete session. Frame CSV contains the raw timestamps. Print creates a comparison for both modes.</p>
+   <p class="links"><a href="https://cannectivity.org/" target="_blank" rel="noreferrer">CANnectivity documentation</a><a href="https://docs.zephyrproject.org/latest/boards/others/canbardo/doc/index.html" target="_blank" rel="noreferrer">CANbardo hardware</a></p>
+  </div>
+ </section>
+ <footer><span>CANbench <span class="ver">1.0</span> · Independent CANnectivity demo</span><span id="stamp"></span></footer>
+</main>
+<section id="paper"></section>
+<dialog id="rules"><form id="ruleForm">
+ <div class="inline"><h2>Release limits</h2><button type="button" class="x" aria-label="Close" data-close="rules"><i data-i="close"></i></button></div>
+ <p>Set tolerances for both modes. Applying limits rechecks the current measurements.</p>
+ <div class="fields">
+  <label>Allowed p95 increase (%)<input required type="number" min="0" max="500" step="any" name="latencyPct"></label>
+  <label>Minimum allowance (ms)<input required type="number" min="0" max="50" step="any" name="floorMs"></label>
+  <label>Min. delivery for A and B (%)<input required type="number" min="0" max="100" step="any" name="deliveryPct"></label>
+  <label>Allowed rate drop (%)<input required type="number" min="0" max="100" step="any" name="ratePct"></label>
+ </div>
+ <p>The p95 check uses the larger of the percentage increase and the minimum allowance. Missing latency data always requires review.</p>
+ <div class="inline"><button class="textbutton" type="button" id="defaults">Reset defaults</button><button class="primary">Apply limits</button></div>
+</form></dialog>
+<dialog id="running" aria-labelledby="runTitle">
+ <div class="kicker">LIVE SOFTWARE LOOPBACK</div><h2 id="runTitle">Running benchmark</h2>
+ <p id="liveText"></p><progress id="progress" value="0" max="1200"></progress>
+ <div class="inline liveNums"><b id="liveCount">0 / 1,200</b><span id="liveTrial"></span></div>
+ <div id="steps"></div><p>Keep this tab visible. Each trial uses a fresh local echo channel. No firmware is running.</p>
+ <button class="secondary" id="cancel">Cancel run</button>
+</dialog>
+<dialog id="library">
+ <div class="inline"><h2>Recorded software tests</h2><button class="x" aria-label="Close" data-close="library"><i data-i="close"></i></button></div>
+ <p>Open a measured Python loopback session. Each recording contains 12 trials and 1,200 scheduled frames. Loading one restores its original limits.</p>
+ <div class="examples">
+  <button data-load="clean">Matched profiles<span>No deliberate change</span></button>
+  <button data-load="delay">Injected FD delay<span>One in five FD replies delayed in B</span></button>
+  <button data-load="loss">5% FD loss<span>15 of 300 FD replies withheld in B</span></button>
+ </div>
+</dialog>
+<dialog id="importHelp">
+ <div class="inline"><h2>Import a session</h2><button class="x" aria-label="Close" data-close="importHelp"><i data-i="close"></i></button></div>
+ <p>Open an exported session or a combined <b>session.json</b> from the companion Python runner. The data stays in this tab.</p>
+ <p>CANbench checks for two profiles, two modes and three trials per combination. Import replaces the active session.</p>
+ <div id="importError" role="alert" hidden></div>
+ <div class="inline"><button class="textbutton" id="example">Download example JSON</button><button class="primary" id="choose">Choose file</button></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+<script id="reference" type="application/json">__TRACE__</script>
+<script>/*METRICS*/</script><script>/*UI*/</script></body></html>
