@@ -1,0 +1,115 @@
+name: CANbench
+run-name: CANbench / ${{ inputs.operation }} / run ${{ github.run_number }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: What would you like to do?
+        type: choice
+        required: true
+        default: demo-delay
+        options:
+          - demo-delay
+          - demo-loss
+          - demo-clean
+          - build
+          - compare
+      baseline:
+        description: A release for build or compare (v1.4.0). Leave empty for demos.
+        type: string
+        required: false
+        default: ""
+      candidate:
+        description: B release for build or compare (v1.5.0). Leave empty for demos.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  OPERATION: ${{ inputs.operation }}
+  BASELINE: ${{ inputs.baseline }}
+  CANDIDATE: ${{ inputs.candidate }}
+
+jobs:
+  report:
+    name: Compare measurements
+    if: inputs.operation != 'build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out CANbench
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the calculations and prepare the report
+        run: |
+          python3 -B -m unittest discover -s canbench -p 'test_*.py'
+          python3 -B canbench/pipeline.py report
+      - name: Save interactive dashboard, CSV and JSON
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CANbench-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Flag a measured regression after saving the report
+        if: inputs.operation == 'compare'
+        run: python3 -B canbench/pipeline.py check
+
+  firmware:
+    name: Prepare CANbardo image ${{ matrix.side }}
+    if: inputs.operation == 'build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        side:
+          - A
+          - B
+    steps:
+      - name: Check out CANbench
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the selected release
+        id: selected
+        env:
+          SIDE: ${{ matrix.side }}
+        run: python3 -B canbench/pipeline.py select
+      - name: Check out the pinned CANnectivity release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CANnectivity/cannectivity
+          ref: ${{ steps.selected.outputs.commit }}
+          path: cannectivity
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Set up Zephyr and the ARM toolchain
+        uses: zephyrproject-rtos/action-zephyr-setup@0730177bc65c3964b56af3574230381f6a783a40 # v1.0.17
+        with:
+          app-path: cannectivity
+          toolchains: arm-zephyr-eabi
+          enable-ccache: "false"
+      - name: Build the application and record the resolved dependencies
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          west build -b canbardo/same70n20b -d build cannectivity/app
+          mkdir -p firmware
+          west manifest --freeze > firmware/west-frozen.yml
+          python canbench/pipeline.py package
+      - name: Save image and build information for a lab operator
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CANbardo-${{ matrix.side }}-${{ steps.selected.outputs.version }}-${{ github.run_attempt }}
+          path: firmware/
+          if-no-files-found: error
+          retention-days: 14
