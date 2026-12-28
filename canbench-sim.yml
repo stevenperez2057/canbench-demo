@@ -1,0 +1,523 @@
+# Add this single file to .github/workflows/canbench-sim.yml
+# The existing CANbench workflow and physical captures are unchanged.
+name: CANbench simulator
+run-name: CANnectivity v1.4.0 vs v1.5.0 / software run ${{ github.run_number }}
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slot: A
+            tag: v1.4.0
+            rev: f229e129aa0859b79f2997d1cdc0443e10d97eee
+            branch: v4.4-branch
+            kernel: ccb1311ba005f33b66cba15da2a20c74a33feb07
+          - slot: B
+            tag: v1.5.0
+            rev: fe5e83019ec5b256c9310ff3396b4a6fea1a027a
+            branch: v4.5-branch
+            kernel: b8fabdfc6dd4556ed7c8d583ad2a91067a9bbc0f
+    env:
+      SLOT: ${{ matrix.slot }}
+      TAG: ${{ matrix.tag }}
+      REV: ${{ matrix.rev }}
+      BRANCH: ${{ matrix.branch }}
+      KERNEL: ${{ matrix.kernel }}
+    steps:
+      - name: Fetch the pinned release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: CANnectivity/cannectivity
+          ref: ${{ matrix.rev }}
+          path: cannectivity
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Lock the Zephyr branch to the recorded revision
+        run: |
+          python - <<'PY'
+          import os, pathlib
+          path = pathlib.Path("cannectivity/west.yml")
+          text = path.read_text()
+          key = "revision: " + os.environ["BRANCH"]
+          if text.count(key) != 1:
+              raise SystemExit("Unexpected west manifest")
+          path.write_text(text.replace(key, "revision: " + os.environ["KERNEL"]))
+          PY
+      - name: Set up Zephyr
+        uses: zephyrproject-rtos/action-zephyr-setup@0730177bc65c3964b56af3574230381f6a783a40
+        with:
+          app-path: cannectivity
+          toolchains: arm-zephyr-eabi
+          enable-ccache: "false"
+      - name: Build the uninstrumented CANbardo release and measure sections
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir bundle
+          test "$(git -C cannectivity rev-parse HEAD)" = "$REV"
+          test "$(git -C zephyr rev-parse HEAD)" = "$KERNEL"
+          west manifest --freeze > bundle/west-frozen.yml
+          # v1.4.0 selects its release configuration with a suffix. v1.5.0 defaults to release.
+          board_args=()
+          if [[ "$SLOT" == A ]]; then board_args=(-- -DFILE_SUFFIX=release); fi
+          west build -d board -b canbardo/same70n20b cannectivity/app "${board_args[@]}"
+          python - <<'PY'
+          from pathlib import Path
+          from elftools.elf.elffile import ELFFile
+          import json, os, subprocess, shutil
+
+          out = Path("bundle")
+          def rev(path):
+              return subprocess.check_output(["git","-C",path,"rev-parse","HEAD"],text=True).strip()
+          info = {"version":os.environ["TAG"],"release":rev("cannectivity"),"kernel":rev("zephyr"),
+                  "slot":os.environ["SLOT"],"run":os.environ["GITHUB_RUN_ID"],
+                  "compiler":subprocess.check_output(["gcc","--version"], text=True).splitlines()[0]}
+          if info["release"] != os.environ["REV"] or info["kernel"] != os.environ["KERNEL"]:
+              raise RuntimeError("Unexpected firmware or Zephyr checkout")
+          with open('board/zephyr/zephyr.elf','rb') as f:
+              elf = ELFFile(f)
+              assert elf.header['e_machine'] == 'EM_ARM'
+              rows = [(s.name,int(s['sh_size']),int(s['sh_flags']),s['sh_type']) for s in elf.iter_sections()
+                      if int(s['sh_flags']) & 2 and s['sh_size']]
+          info["initialized"] = sum(n for _,n,_,kind in rows if kind != "SHT_NOBITS")
+          info["writable"] = sum(n for _,n,flags,_ in rows if flags & 1)
+          assert info["initialized"] > 0 and info["writable"] > 0
+          (out/"info.json").write_text(json.dumps(info, indent=2)+"\n")
+          (out/"sections.json").write_text(json.dumps(rows,indent=2)+"\n")
+          shutil.copyfile("board/zephyr/.config",out/"board.config")
+          print(json.dumps(info,indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("### CANbardo ELF ·", info["version"],"\n",file=f)
+              print("Initialized allocated bytes", info["initialized"],"  \nWritable allocated bytes",info["writable"],file=f)
+              print("\nLinked release image only. The two measures overlap. No device was flashed.",file=f)
+          PY
+      - name: Instrument the simulator receive path
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > host.inc <<'HOST'
+          /* Host side of Zephyr native_sim. The simulator clock is deliberately unused. */
+          #ifndef _POSIX_C_SOURCE
+          #define _POSIX_C_SOURCE 200809L
+          #endif
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <time.h>
+          unsigned long long cb_ns(void);
+          void cb_dump(int bytes, unsigned int n, const unsigned long long *times);
+          void cb_finish(int code);
+          unsigned long long cb_ns(void)
+          {
+              struct timespec t;
+              if (clock_gettime(CLOCK_MONOTONIC, &t)) {
+                  cb_finish(26);
+              }
+              return 1000000000ULL * (unsigned long long)t.tv_sec + (unsigned long long)t.tv_nsec;
+          }
+          void cb_dump(int bytes, unsigned int n, const unsigned long long *times)
+          {
+              printf("\nCANBENCH %d", bytes);
+              for (unsigned int i = 0; i < n; i++) {
+                  printf(" %llu", times[i]);
+              }
+              printf("\n");
+              fflush(stdout);
+          }
+          void cb_finish(int code)
+          {
+              printf("\nCANBENCH_EXIT %d\n", code);
+              fflush(stdout);
+              _Exit(code);
+          }
+          HOST
+          cat > probe.inc <<'PROBE'
+          /* In the instrumented simulator only. No real USB endpoints. */
+          #include <string.h>
+          extern unsigned long long cb_ns(void);
+          extern void cb_dump(int bytes, unsigned int n, const unsigned long long *times);
+          extern void cb_finish(int code);
+          void cb_measure(const struct device *bus);
+
+          static K_SEM_DEFINE(cb_arrived, 0, 1);
+          static struct net_buf *cb_observed;
+          static unsigned long long cb_arrival;
+          static unsigned long long cb_times[2000];
+
+          static void cb_receive(struct net_buf *packet)
+          {
+              cb_arrival = cb_ns();
+              cb_observed = packet;
+              k_sem_give(&cb_arrived);
+          }
+
+          void cb_measure(const struct device *bus)
+          {
+              if (can_set_mode(bus, CAN_MODE_LOOPBACK | CAN_MODE_FD) || can_start(bus)) {
+                  cb_finish(21);
+                  return;
+              }
+              for (int fd = 0; fd <= 1; ++fd) {
+                  const int length = fd ? 64 : 8;
+                  struct can_frame tx = {0};
+                  tx.id = 0x321;
+                  tx.flags = fd ? CAN_FRAME_FDF : 0;
+                  tx.dlc = fd ? 15 : 8;
+                  for (int i = 0; i < 2200; ++i) {
+                      for (int j = 0; j < length; ++j) {
+                          tx.data[j] = (uint8_t)(i * 13 + j);
+                      }
+                      tx.data[0] = (uint8_t)i;
+                      tx.data[1] = (uint8_t)(i >> 8);
+                      unsigned long long start = cb_ns();
+                      if (can_send(bus, &tx, K_MSEC(250), NULL, NULL)) {
+                          cb_finish(22);
+                          return;
+                      }
+                      if (k_sem_take(&cb_arrived, K_MSEC(250))) {
+                          cb_finish(23);
+                          return;
+                      }
+                      struct net_buf *b = cb_observed;
+                      struct gs_usb_host_frame_hdr header;
+                      if (cb_arrival <= start || !b || b->len != sizeof(header) + length) {
+                          cb_finish(24);
+                          return;
+                      }
+                      memcpy(&header, b->data, sizeof(header));
+                      if (header.echo_id != GS_USB_HOST_FRAME_ECHO_ID_RX_FRAME ||
+                          sys_le32_to_cpu(header.can_id) != tx.id || header.channel != 0 ||
+                          header.can_dlc != tx.dlc || header.flags != (fd ? GS_USB_CAN_FLAG_FD : 0) ||
+                          memcmp(b->data + sizeof(header), tx.data, length)) {
+                          cb_finish(25);
+                          return;
+                      }
+                      if (i >= 200) {
+                          cb_times[i - 200] = cb_arrival - start;
+                      }
+                      net_buf_unref(b);
+                  }
+                  cb_dump(length, 2000, cb_times);
+              }
+              cb_finish(0);
+          }
+          PROBE
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          app = Path("cannectivity/app")
+          overlay = app / "boards/native_sim.overlay"
+          s = overlay.read_text()
+          s, count = re.subn(r'compatible = "zephyr,native-linux-can";\s*host-interface = "cannectivity[012]";',
+                             'compatible = "zephyr,can-loopback";', s)
+          if count != 3:
+              raise SystemExit("Unexpected native_sim CAN mapping")
+          overlay.write_text(s)
+
+          def replace(path, needle, value, expected=1):
+              src = path.read_text()
+              if src.count(needle) != expected:
+                  raise SystemExit("Unexpected hook location in " + str(path))
+              path.write_text(src.replace(needle, value))
+
+          # Let the release initialize the USB class. No USB host connection or traffic.
+          replace(app / 'src/usb.c', 'err = usbd_enable(&usbd);', 'err = 0; /* simulator sink */', expected=2)
+          anchor = 'LOG_INF("CANnectivity firmware initialized'
+          replace(app / 'src/main.c', anchor,
+                  'extern void cb_measure(const struct device *bus);\n\tcb_measure(channels[0]);\n\t' + anchor)
+          driver = Path("cannectivity/subsys/usb/device_next/class/gs_usb.c")
+          hook = 'static void gs_usb_rx_thread('
+          replace(driver, hook, Path('probe.inc').read_text() + '\n\n' + hook)
+          log = 'LOG_HEXDUMP_DBG(buf->data, buf->len, "RX host frame");'
+          replace(driver, log, 'cb_receive(buf);\n\t\tcontinue; /* timed endpoint before USB */')
+          (app / 'cb_clock.c').write_text(Path('host.inc').read_text())
+          with (app / 'CMakeLists.txt').open("a") as f:
+              f.write('\ntarget_sources(native_simulator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cb_clock.c)\n')
+          PY
+      - name: Configure virtual USB and build the loopback simulator
+        shell: bash
+        run: |
+          python - <<'PY'
+          # Both tags use DEVICE_DT_GET(zephyr_udc0) during usbd_init. Stopping
+          # before USB transmission still requires a working controller at link time.
+          from pathlib import Path
+          import html, os, re, shutil, subprocess
+
+          out = Path("bundle")
+          tag = os.environ["TAG"]
+          usb = Path("zephyr/snippets/usbip-native-sim/usbip-native-sim.overlay").resolve()
+          conf = Path("simulator.conf").resolve()
+          # Use the native simulator's controller pair without a USB/IP server or TAP interface.
+          conf.write_text("CONFIG_USB_HOST_STACK=y\nCONFIG_UHC_VIRTUAL=y\nCONFIG_UDC_VIRTUAL=y\n"
+                          "CONFIG_CAN_LOOPBACK=y\nCONFIG_CAN_FD_MODE=y\n")
+          args = [f"-DEXTRA_DTC_OVERLAY_FILE={usb}", f"-DEXTRA_CONF_FILE={conf}"]
+          if os.environ["SLOT"] == "B":
+              args.append("-DFILE_SUFFIX=debug")
+
+          def run(cmd):
+              print("Running", *cmd, flush=True)
+              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, errors="replace")
+              print(proc.stdout, flush=True)
+              with (out/"simulator.log").open("a") as f:
+                  f.write(proc.stdout)
+              if proc.returncode:
+                  lines = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout).splitlines()
+                  i = next((i for i,s in enumerate(lines) if re.search(
+                      r"undefined reference|(?:fatal )?\berror:|CMake Error|devicetree error|undefined symbol",
+                      s, re.I)), max(0,len(lines)-6))
+                  detail = "\n".join(s[:350] for s in lines[max(0,i-1):i+6])
+                  raise RuntimeError(detail or f"{cmd[0]} exited with code {proc.returncode}")
+
+          try:
+              if not usb.is_file():
+                  raise RuntimeError(f"Missing virtual USB overlay {usb}")
+              # EXTRA_DTC_OVERLAY_FILE appends to CANnectivity's own channel overlay.
+              run(["west","build","--cmake-only","-d","sim","-b","native_sim/native/64",
+                   "cannectivity/app","--",*args])
+              cfg = Path("sim/zephyr/.config")
+              dt = Path("sim/zephyr/zephyr.dts")
+              shutil.copyfile(cfg,out/"simulator.config")
+              shutil.copyfile(dt,out/"simulator.dts")
+              enabled = set(cfg.read_text().splitlines())
+              required = ("USB_DEVICE_STACK_NEXT","USBD_GS_USB","UHC_VIRTUAL","UDC_VIRTUAL",
+                          "CAN_LOOPBACK","CAN_FD_MODE")
+              missing = [f"CONFIG_{opt}=y" for opt in required if f"CONFIG_{opt}=y" not in enabled]
+              if missing:
+                  raise RuntimeError("Missing simulator settings " + ", ".join(missing))
+              run(["cmake","--build","sim"])
+              shutil.copyfile("sim/zephyr/zephyr.exe",out/"receiver")
+          except (OSError, RuntimeError) as exc:
+              (out/"error.txt").write_text(str(exc)+"\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                  print(f"### Simulator build failed for {tag}\n",file=f)
+                  print("<pre>"+html.escape(str(exc))+"</pre>",file=f)
+              raise
+          PY
+      - name: Keep build evidence for the measuring job
+        if: ${{ !cancelled() && hashFiles('bundle/info.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sim-${{ matrix.slot }}
+          path: bundle/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  measure:
+    name: Measure both on one runner
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: sim-*
+          path: runs
+      - name: Alternate releases and verify every frame
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir report
+          cat > run.py <<'PY'
+          """Execute GitHub's two instrumented Linux builds on one hosted runner."""
+          import csv
+          import html
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import statistics
+          import subprocess
+
+          out = Path('report')
+          expected = {
+              "A": ("v1.4.0", "f229e129aa0859b79f2997d1cdc0443e10d97eee", "ccb1311ba005f33b66cba15da2a20c74a33feb07"),
+              "B": ("v1.5.0", "fe5e83019ec5b256c9310ff3396b4a6fea1a027a", "b8fabdfc6dd4556ed7c8d583ad2a91067a9bbc0f"),
+          }
+          cases = {8: "Classic CAN", 64: "CAN FD"}
+          info, programs = {}, {}
+          lines, sections = [], []
+          md = ["# CANnectivity software comparison", "",
+                "**A · v1.4.0   /   B · v1.5.0**", "",
+                "Host simulation and linked image sizes. No USB connection, physical CAN bus or board was used.", ""]
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+          def table(title, columns, rows):
+              md.extend(["## "+title, "", "| "+" | ".join(columns)+" |",
+                         "|"+(" --- |"*len(columns))])
+              md.extend("| "+" | ".join(map(str,r))+" |" for r in rows)
+              md.append("")
+              sections.append((title,columns,rows))
+
+          def ratio(a,b):
+              return f"{(b/a-1)*100:+.2f}%" if a else "n/a"
+
+          def percentile(xs, p):
+              return sorted(xs)[math.ceil(len(xs)*p)-1]
+
+          def parse(text):
+              require(text.count("CANBENCH_EXIT 0") == 1, "Missing clean completion marker.")
+              got = {}
+              for s in text.splitlines():
+                  if not s.startswith("CANBENCH "):
+                      continue
+                  mode, *seq = map(int, s.split()[1:])
+                  require(mode in cases and mode not in got and len(seq) == 2000 and min(seq)>0,
+                          "Missing, repeated or invalid timing samples.")
+                  got[mode] = seq
+              require(set(got)==set(cases), "Expected both payload sizes.")
+              return got
+
+          def run(side, rnd):
+              exe=programs[side]
+              dest=out/f"run-{rnd}-{side}.log"
+              try:
+                  p=subprocess.run([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                                   encoding="utf-8",errors="replace",timeout=35)
+              except subprocess.TimeoutExpired as exc:
+                  dest.write_bytes(exc.stdout or b"")
+                  raise RuntimeError(f"Simulator {side} timed out. Inspect {dest.name}.") from exc
+              dest.write_text(p.stdout)
+              require(p.returncode == 0, f"Simulator {side} exited with code {p.returncode}. Inspect {dest.name}.")
+              return parse(p.stdout)
+
+          def execute():
+              for side in "AB":
+                  base=Path("runs")/("sim-"+side)
+                  require((base/'info.json').is_file(), f"Missing build {side}. Inspect its build job.")
+                  x=json.loads((base/'info.json').read_text())
+                  require(tuple(x[k] for k in ("version","release","kernel"))==expected[side]
+                      and x["slot"]==side and x["run"]==os.environ["GITHUB_RUN_ID"],"Unexpected build source.")
+                  info[side]=x
+                  for name in ("info.json","sections.json","west-frozen.yml","board.config","simulator.config",
+                               "simulator.dts","simulator.log"):
+                      if (base/name).is_file():
+                          shutil.copyfile(base/name,out/(side+"-"+name))
+                  programs[side]=(base/"receiver").resolve()
+              sizes=[]
+              for field,label in (("initialized","Initialized"), ("writable","Writable")):
+                  a,b=(info[s][field] for s in "AB")
+                  sizes.append([label,f"{a:,}",f"{b:,}",f"{b-a:+,}",ratio(a,b)])
+              table("CANbardo release builds", ["Allocated sections","A bytes","B bytes","B − A","Change"],sizes)
+              md.extend(["Initialized counts allocated sections with file contents. Writable includes allocated zero-fill memory. "
+                         "The two categories overlap. The figures exclude runtime stack peaks and actual device traffic.", ""])
+              for side,exe in programs.items():
+                  require(exe.is_file(),f"Missing simulator {side}. See the build job. Only static results are available.")
+                  exe.chmod(0o700)
+              require(info['A']['compiler']==info['B']['compiler'],"Host compiler versions differ. Re-run both build jobs.")
+              if hasattr(os,"sched_getaffinity"):
+                  core=min(os.sched_getaffinity(0))
+                  os.sched_setaffinity(0,{core})
+              trials = {(s,m):[] for m in cases for s in "AB"}
+              with (out/'frames.csv').open('w',newline='') as raw, (out/'trials.csv').open('w',newline='') as agg:
+                  writer,summary = csv.writer(raw),csv.writer(agg)
+                  writer.writerow(["round","position","version","payload_bytes","index","elapsed_ns"])
+                  summary.writerow(["round","position","version","payload_bytes","verified","median_us","p95_us"])
+                  for rnd,order in enumerate(["AB","BA"]*3,1):
+                      for pos,side in enumerate(order,1):
+                          print("Round",rnd,info[side]["version"],flush=True)
+                          for mode,xs in run(side,rnd).items():
+                              prefix=[rnd,pos,info[side]["version"],mode]
+                              writer.writerows(prefix+[j,x] for j,x in enumerate(xs))
+                              med=statistics.median(xs)/1000
+                              tail=percentile(xs,.95)/1000
+                              summary.writerow(prefix+[len(xs),med,tail])
+                              trials[side,mode].append((med,tail))
+              snapshots=[]
+              estimates=[]
+              for mode,label in cases.items():
+                  for index,stat in enumerate(["Median","P95"]):
+                      a,b=([row[index] for row in trials[s,mode]] for s in "AB")
+                      ma,mb=statistics.median(a),statistics.median(b)
+                      estimates.append([label,stat,f"{ma:.3f}",f"{mb:.3f}",ratio(ma,mb),
+                                        f"{sum(y<x for x,y in zip(a,b))}/6"])
+                      snapshots.append([label,stat,f"{min(a):.3f} to {max(a):.3f}",f"{min(b):.3f} to {max(b):.3f}"])
+              table("Simulated receive time", ["Mode","Statistic","A µs","B µs","Change","B lower"],estimates)
+              md.extend(["Lower is faster on this host. Each estimate is the median of six trial statistics. "
+                         "The change is relative to A. B lower counts paired rounds in which B took less time.", ""])
+              table("Trial ranges",["Mode","Statistic","A µs","B µs"],snapshots)
+              md.extend(["**48,000 timed frames verified.** Six rounds per version with 2,000 frames per mode and "
+                         "200 additional warmups per mode in each round. Order alternates AB and BA on one CPU core.", "",
+                         "The host monotonic clock measures from can_send on the Zephyr loopback controller to the CANnectivity "
+                         "receive thread just before USB submission. The test validates each header, sequence and payload. "
+                         "It stops on a timeout or mismatch. No synthetic delay or loss is injected.", "",
+                         "Each simulator uses the release's debug profile and its own pinned Zephyr version. "
+                         "A difference can reflect the RTOS, compiler settings, simulator scheduling or the library. "
+                         "This is not evidence of USB latency, bus capacity or a hardware performance regression.", ""])
+              (out/'metrics.json').write_text(json.dumps({"source":"native_sim","units":"microseconds",
+                 "estimator":"median of six per-run statistics","timing":estimates,
+                 "timing_columns":["mode","statistic","A","B","change","B_lower"],"size":sizes,
+                 "size_columns":["allocated_sections","A_bytes","B_bytes","diff_bytes","change"],
+                 "builds":info,"host":platform.platform()},indent=2))
+
+          def publish(problem):
+              if problem:
+                  md.extend(["## Timing unavailable","",str(problem),"","Do not use incomplete logs to rank the releases.",""])
+              md.append("## Build references")
+              for s,d in info.items():
+                  md.extend(["", f"- {s} · {d['version']} · CANnectivity `{d['release']}` · Zephyr `{d['kernel']}`"])
+              md.extend(["","Raw samples, trial results, manifests and diagnostics are in the **CANbench-simulation** artifact."])
+              summary="\n".join(md)+"\n"
+              (out/"summary.md").write_text(summary)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  f.write(summary)
+              def esc(t):
+                  return html.escape(str(t).replace("**","").replace("`",""))
+              page="""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+              <title>CANbench | Simulated receive time</title><style>
+              *{box-sizing:border-box}body{margin:0;background:#f2f6f8;color:#143246;font:16px/1.55 system-ui,sans-serif}
+              main{width:min(96%,940px);margin:28px auto;background:white;border-top:6px solid #08796b;padding:3.7%}
+              strong{color:#007264;letter-spacing:.13em;font-size:13px}h1{font-size:clamp(24px,4vw,37px);line-height:1.18;letter-spacing:-.035em;margin:15px 0}
+              h2{font-size:19px;margin-top:28px}p{color:#41576a;overflow-wrap:anywhere;font-size:15px}
+              section{overflow:auto}table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:14px;text-align:right;font-variant-numeric:tabular-nums}
+              th{color:white;background:#163448}td,th{padding:10px}td:first-child,th:first-child{text-align:left}tr:nth-child(even){background:#edf7f5}
+              @media print{main{margin:0;padding:12px;width:100%}p{font-size:11px}td,th{padding:6px;font-size:11px}h2{margin-top:15px}h1{font-size:22px}}
+              </style><main><strong>CANBENCH &nbsp; / &nbsp; NO HARDWARE</strong>"""
+              for x in md:
+                  if not x or x.startswith("|"): continue
+                  if x.startswith("# "):page+="<h1>"+esc(x[2:])+"</h1>"
+                  elif x.startswith("## "):
+                      page+="<h2>"+esc(x[3:])+"</h2>"
+                      for title,cols,rows in sections:
+                          if title==x[3:]:
+                              page+="<section><table><tr>"+''.join('<th>'+esc(v)+'</th>' for v in cols)+"</tr>"
+                              for row in rows:
+                                  page+="<tr>"+''.join('<td>'+esc(v)+'</td>' for v in row)+"</tr>"
+                              page+="</table></section>"
+                  else:page+="<p>"+esc(x)+"</p>"
+              (out/"CANbench-simulation.html").write_text(page+"</main></html>")
+
+          try:
+              execute()
+          except Exception as problem:
+              publish(problem)
+              raise
+          else:
+              publish(None)
+          PY
+          python3 run.py
+      - name: Archive results and diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: CANbench-simulation-${{ github.run_number }}-${{ github.run_attempt }}
+          path: report/
+          if-no-files-found: warn
+          retention-days: 14
